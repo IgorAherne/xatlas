@@ -5518,20 +5518,28 @@ private:
 	{
 		XA_PROFILE_START(clusteredChartsMerge)
 		const uint32_t chartCount = m_charts.size();
+		// Per-neighbour sums, indexed by chart id. Only the slots of the charts one boundary walk touched
+		// become non-zero, and those are cleared again after the walk, so the arrays are zeroed once here
+		// instead of once per chart tested.
+		m_sharedBoundaryLengths.resize(chartCount);
+		m_sharedBoundaryLengths.zeroOutMemory();
+		m_sharedBoundaryLengthsNoSeams.resize(chartCount);
+		m_sharedBoundaryLengthsNoSeams.zeroOutMemory();
+		m_sharedBoundaryEdgeCountNoSeams.resize(chartCount);
+		m_sharedBoundaryEdgeCountNoSeams.zeroOutMemory();
+		// 1 = tested and merged with nothing since it or a neighbour last changed. A chart's test reads only
+		// itself and the charts it borders, so such a chart would fail again and is skipped on a restart.
+		m_mergeTested.resize(chartCount);
+		m_mergeTested.zeroOutMemory();
 		// Merge charts progressively until there's none left to merge.
 		for (;;) {
 			bool merged = false;
 			for (int c = chartCount - 1; c >= 0; c--) {
 				Chart *chart = m_charts[c];
-				if (chart == nullptr)
+				if (chart == nullptr || m_mergeTested[c])
 					continue;
 				float externalBoundaryLength = 0.0f;
-				m_sharedBoundaryLengths.resize(chartCount);
-				m_sharedBoundaryLengths.zeroOutMemory();
-				m_sharedBoundaryLengthsNoSeams.resize(chartCount);
-				m_sharedBoundaryLengthsNoSeams.zeroOutMemory();
-				m_sharedBoundaryEdgeCountNoSeams.resize(chartCount);
-				m_sharedBoundaryEdgeCountNoSeams.zeroOutMemory();
+				m_mergeNeighbors.clear();
 				const uint32_t faceCount = chart->faces.size();
 				for (uint32_t i = 0; i < faceCount; i++) {
 					const uint32_t f = chart->faces[i];
@@ -5544,6 +5552,8 @@ private:
 							if (neighborChart == -1)
 								externalBoundaryLength += l;
 							else if (m_charts[neighborChart] != chart) {
+								if (m_sharedBoundaryEdgeCountNoSeams[neighborChart] == 0)
+									m_mergeNeighbors.push_back(uint32_t(neighborChart));
 								if ((it.isSeam() && (isNormalSeam(it.edge()) || it.isTextureSeam()))) {
 									externalBoundaryLength += l;
 								} else {
@@ -5555,7 +5565,11 @@ private:
 						}
 					}
 				}
-				for (int cc = chartCount - 1; cc >= 0; cc--) {
+				// Every other chart has a shared length of zero and would be skipped by the first test below,
+				// so only the neighbours are visited, in the order a scan over all ids meets them: descending.
+				insertionSort(m_mergeNeighbors.data(), m_mergeNeighbors.size());
+				for (int n = int(m_mergeNeighbors.size()) - 1; n >= 0; n--) {
+					const int cc = int(m_mergeNeighbors[n]);
 					if (cc == c)
 						continue;
 					Chart *chart2 = m_charts[cc];
@@ -5593,29 +5607,52 @@ private:
 					merged = true;
 					break;
 				}
-				if (merged)
-					break;
+				for (uint32_t n = 0; n < m_mergeNeighbors.size(); n++) {
+					const uint32_t cc = m_mergeNeighbors[n];
+					m_sharedBoundaryLengths[cc] = 0.0f;
+					m_sharedBoundaryLengthsNoSeams[cc] = 0.0f;
+					m_sharedBoundaryEdgeCountNoSeams[cc] = 0;
+				}
+				if (!merged) {
+					m_mergeTested[c] = 1;
+					continue;
+				}
+				// The merged chart is new to every chart around it (chart2's neighbours included, their faces
+				// now point at it), so their earlier tests no longer hold.
+				const uint32_t mergedFaceCount = chart->faces.size();
+				for (uint32_t i = 0; i < mergedFaceCount; i++) {
+					for (Mesh::FaceEdgeIterator it(m_data.mesh, chart->faces[i]); !it.isDone(); it.advance()) {
+						if (it.isBoundary())
+							continue;
+						const int neighborChart = m_faceCharts[it.oppositeFace()];
+						if (neighborChart != -1)
+							m_mergeTested[neighborChart] = 0;
+					}
+				}
+				m_mergeTested[c] = 0;
+				break;
 			}
 			if (!merged)
 				break;
 		}
-		// Remove deleted charts.
-		for (int c = 0; c < int32_t(m_charts.size()); /*do not increment if removed*/) {
+		// Remove deleted charts: compact once and renumber the faces once, instead of a pass over every face
+		// per deleted chart.
+		m_mergeRemap.resize(chartCount);
+		uint32_t kept = 0;
+		for (uint32_t c = 0; c < chartCount; c++) {
 			if (m_charts[c] == nullptr) {
-				m_charts.removeAt(c);
-				// Update m_faceCharts.
-				const uint32_t faceCount = m_faceCharts.size();
-				for (uint32_t i = 0; i < faceCount; i++) {
-					XA_DEBUG_ASSERT(m_faceCharts[i] != c);
-					XA_DEBUG_ASSERT(m_faceCharts[i] <= int32_t(m_charts.size()));
-					if (m_faceCharts[i] > c) {
-						m_faceCharts[i]--;
-					}
-				}
-			} else {
-				m_charts[c]->id = c;
-				c++;
+				m_mergeRemap[c] = -1;
+				continue;
 			}
+			m_mergeRemap[c] = int(kept);
+			m_charts[c]->id = int(kept);
+			m_charts[kept++] = m_charts[c];
+		}
+		m_charts.resize(kept);
+		const uint32_t faceChartCount = m_faceCharts.size();
+		for (uint32_t i = 0; i < faceChartCount; i++) {
+			if (m_faceCharts[i] != -1)
+				m_faceCharts[i] = m_mergeRemap[m_faceCharts[i]];
 		}
 		XA_PROFILE_END(clusteredChartsMerge)
 	}
@@ -6105,6 +6142,9 @@ private:
 	Array<float> m_sharedBoundaryLengths;
 	Array<float> m_sharedBoundaryLengthsNoSeams;
 	Array<uint32_t> m_sharedBoundaryEdgeCountNoSeams;
+	Array<uint32_t> m_mergeNeighbors;
+	Array<uint8_t> m_mergeTested;
+	Array<int> m_mergeRemap;
 #endif
 	bool m_placingSeeds;
 };
